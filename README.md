@@ -76,7 +76,7 @@ The three functions `navigate`, `guide` and `steer` in the code follow the diagr
 
 ## Checks
 
-- **Two languages, one result.** Without sensor noise, the Python and MATLAB versions agree to nine decimals, with and without an engine failure.
+- **Two languages, one result.** Without sensor noise, the Python and MATLAB versions agree to nine decimals, with and without an engine failure. With its own random noise, the MATLAB version passes all ten stress cases too (run in GNU Octave 8.4).
 - **Physics.** The pressure at the ground equals the weight of the air above it, and the propellant used matches the thrust history.
 - **Time step.** Half the time step gives the same landing.
 - **Every engine, any height.** In 100 more landings one of the four engines stopped somewhere between 600 m and 15 m. All of them met all nine requirements. The largest gimbal angle was 10.6°, and the largest tilt at touchdown was 9.7°.

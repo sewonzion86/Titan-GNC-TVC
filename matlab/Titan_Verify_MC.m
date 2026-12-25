@@ -32,7 +32,7 @@ CASES = {
  'mass +3%'                       struct('massScale',1.03)
  'TVC misalign x3'                struct('misalign',3*[0.2;-0.15]*d)
  'gyro bias x3'                   struct('gyroBias',3*[0.010;-0.008;0.006]*d)
- 'offset start 150 m'             struct('x0',[-150;100])
+ 'start 180 m off target'         struct('x0',[-150;100])
 };
 
 fprintf('=== STRESS CASES ===\n');

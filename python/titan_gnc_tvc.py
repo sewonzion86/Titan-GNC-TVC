@@ -572,7 +572,7 @@ CASES = [
     ("mass +3%", dict(massScale=1.03)),
     ("TVC misalign x3", dict(misalign=3 * np.array([0.2, -0.15]) * D2R)),
     ("gyro bias x3", dict(gyroBias=3 * np.array([0.010, -0.008, 0.006]) * D2R)),
-    ("offset start 150 m", dict(x0=np.array([-150.0, 100.0]))),
+    ("start 180 m off target", dict(x0=np.array([-150.0, 100.0]))),
 ]
 
 
