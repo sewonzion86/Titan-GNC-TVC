@@ -1,10 +1,15 @@
-function out = Titan_GNC_TVC_V2(doPlots,seed,opts)
-% 6-DOF Titan powered descent: 2-axis TVC, ZEM/ZEV guidance, noisy sensors, optional engine-out.
-%   out = Titan_GNC_TVC_V2(doPlots, seed, opts)    opts = struct overriding fields of params()
-%   Titan_GNC_TVC_V2(false,12,struct('windScale',3,'engFailIdx',2))
-% World: x east, y north, z up. Body x = thrust axis. Quaternion scalar-first, body->world.
-% State: pos(3) vel(3) quat(4) rate(3) mass pitchGimbal yawGimbal thrust.
-% Vehicle values are assumed (notional). Not flight software.
+function out = Titan_GNC_TVC(doPlots,seed,opts)
+% Titan powered-descent simulation: 6-DOF lander, noisy sensors, guidance and thrust-vector control.
+%
+%   Titan_GNC_TVC;                                   nominal landing, then the plots
+%   out = Titan_GNC_TVC(false);                      nominal landing, text only
+%   out = Titan_GNC_TVC(false,12,struct('windScale',3,'engFailIdx',2));
+%
+% opts is a struct that overrides any field of params() below.
+% World axes: x east, y north, z up. Body x is the thrust axis. Quaternions are scalar first, body to world.
+% State (17): position 3, velocity 3, quaternion 4, body rates 3, mass, pitch gimbal, yaw gimbal, thrust.
+% The vehicle numbers are assumed, not from a real lander. This is a study model, not flight software.
+% Runs in MATLAB and in GNU Octave. python/titan_gnc_tvc.py is the same model.
 
 if nargin < 1, doPlots = true; end
 if nargin < 2, seed = 7; end
@@ -12,10 +17,10 @@ if nargin < 3, opts = struct(); end
 P = params();
 fn = fieldnames(opts);
 for i = 1:numel(fn)
-    if ~isfield(P,fn{i}), error('Titan_GNC_TVC_V2:badOption','Unknown option: %s',fn{i}); end
+    if ~isfield(P,fn{i}), error('Titan_GNC_TVC:badOption','Unknown option: %s',fn{i}); end
     P.(fn{i}) = opts.(fn{i});
 end
-if P.m0*P.massScale <= P.mDry, error('Titan_GNC_TVC_V2:badMass','Wet mass must exceed dry mass.'); end
+if P.m0*P.massScale <= P.mDry, error('Titan_GNC_TVC:badMass','Wet mass must exceed dry mass.'); end
 P.atm = buildAtmosphere(P);
 if exist('OCTAVE_VERSION','builtin') ~= 0, randn('state',seed); else, rng(seed); end
 
@@ -135,12 +140,15 @@ P.radarSigma0 = 0.3;  P.radarSigmaK = 0.005;  P.radarMax = 5000;
 P.dopSigma0 = 0.03;  P.dopSigmaK = 0.002;
 P.trnSigma = 3.0;  P.trnEvery = 50;  P.trnAlt = 1500;
 P.navPosErr = [8;8;5];  P.navVelErr = 0.2;  P.navAttErr = 0.1*d;  P.massEstErr = 0.005;
-P.kR1 = 5;  P.kR2 = 6.25;  P.kDop = 0.2;  P.kT1 = 1.0;  P.kT2 = 0.3;
+P.kR1 = 5;  P.kR2 = 6.25;  P.kDop = 0.2;  P.kT1 = 0.2;  P.kT2 = 0.02;            % navigation gains
 P.dt = 0.01;  P.ctrlHz = 50;  P.tEnd = 300;
-P.aBrake = 4.0;  P.hMargin = 400;  P.vTouch = 1.0;  P.tgoMin = 1.5;
-P.tiltMax = 25*d;  P.tiltLow = 8*d;  P.hTilt = 100;  P.hFinal = 15;
-P.vLatMax = 15;  P.kLat = 1.0;  P.kPos = 0.4;  P.latUse = 0.5;
+% guidance: brake to vGate by hGate, then steer to the target and land
+P.hGate = 350;  P.vGate = 14;  P.hSwitch = 40;  P.aBrake = 1.0;  P.hMargin = 50;  P.vTouch = 1.0;  P.tgoMin = 1.5;  P.hFinal = 15;  P.kSlow = 0.18;
+P.kLat = 0.40;  P.kPos = 0.10;  P.vLatMax = 15;  P.aDivert = 0.30;  P.latUse = 0.5;  P.effMin = 0.35;
+P.tiltMax = 25*d;  P.tiltLow = 8*d;  P.tiltTouch = 3*d;  P.hTilt = 100;
+% attitude control
 P.wn = 1.2;  P.zeta = 0.9;  P.Kp = P.wn^2;  P.Kd = 2*P.zeta*P.wn;  P.Ki = 0.1;  P.intMax = 1.0;
+P.wMax = 5*d;  P.alMax = 10*d;  P.tSettle = 0.5;  P.tauFF = 0.6;
 end
 
 % =========================================================================
@@ -262,14 +270,38 @@ C.bE = P.gyroBias + P.gyroBiasResid*randn(3,1);
 C.intY = 0;  C.intZ = 0;  C.Tf = 0;  C.Tprev = 0;
 C.mE = max(X(14)*(1 + P.massEstErr*randn), P.mDry);
 C.eB = zeros(3,1);
-C.engOut = false;  C.tFail = -1;
+C.engOut = false;  C.tFail = -1;  C.gate = false;  C.ff = [0;0];
 end
 
 function [C,cmd] = flightSoftware(t,S,C,P)
+% One 50 Hz step. Returns the controller memory and [throttle; pitch; yaw; roll torque].
 dtc = 1/P.ctrlHz;
 cmd = [0;0;0;0];
-fE = 1;  if C.engOut, fE = (P.nEng-1)/P.nEng; end
+[C,wE,RE] = navigate(S,C,P,dtc);
+[~,IE] = massProps(C.mE,P);
+cmd(4) = max(min(-IE(1,1)*wE(1),P.rcsMax),-P.rcsMax);
 
+if C.phase == 0                 % falling, engine off
+    if C.vE(3) < 0 && C.pE(3) <= ignitionAltitude(C.vE(3),P)
+        C.phase = 1;
+    else
+        C.eB = zeros(3,1);
+        return
+    end
+end
+C.tPhase = C.tPhase + dtc;
+
+if P.engFailIdx > 0 && ~C.engOut && C.pE(3) < P.engFailAlt
+    if C.tFail < 0, C.tFail = t; end
+    C.engOut = (t - C.tFail) >= P.fdirDelay;
+end
+
+[C,F] = guide(C,P);
+[C,cmd(1:3)] = steer(F,wE,RE,C,P,dtc);
+end
+
+function [C,wE,RE] = navigate(S,C,P,dtc)
+% Dead-reckon with the IMU, then pull the estimate towards each sensor with a fixed gain.
 wE = S.gyro - C.bE;
 C.qE = quatIntegrate(C.qE,wE,dtc);
 RE = quat2R(C.qE);
@@ -282,86 +314,100 @@ if S.radarValid
 end
 C.vE = C.vE + P.kDop*(RE*S.dopp - C.vE);
 if S.trnNew
+    % Each position fix is only good to 3 m, so take a fifth of it, not all of it.
     Tg = P.trnEvery*dtc;
     rg = S.trnPos - C.pE(1:2);
     C.pE(1:2) = C.pE(1:2) + P.kT1*Tg*rg;
     C.vE(1:2) = C.vE(1:2) + P.kT2*Tg*rg;
 end
+% Track thrust and mass from what was commanded.
+fE = 1;  if C.engOut, fE = (P.nEng-1)/P.nEng; end
 C.Tf = C.Tf + (C.Tprev - C.Tf)*dtc/P.tauT;
 C.mE = max(C.mE - fE*C.Tf/(P.Isp*P.g0)*dtc, P.mDry);
-[burnE,IE] = massProps(C.mE,P);
-armE = P.armWet + burnE*(P.armDry-P.armWet);
-
-cmd(4) = max(min(-IE(1,1)*wE(1),P.rcsMax),-P.rcsMax);
-
-hE = C.pE(3);  vE = C.vE;
-
-if C.phase == 0
-    hIgn = vE(3)^2/(2*P.aBrake) + P.hMargin;
-    if vE(3) < 0 && hE <= hIgn
-        C.phase = 1;  C.tPhase = 0;
-    else
-        C.eB = zeros(3,1);
-        return
-    end
 end
-C.tPhase = C.tPhase + dtc;
 
-if P.engFailIdx > 0 && ~C.engOut && hE < P.engFailAlt
-    if C.tFail < 0, C.tFail = t; end
-    if t - C.tFail >= P.fdirDelay, C.engOut = true; end
+function h = ignitionAltitude(vz,P)
+% Height needed to brake from vz to vGate at aBrake and still reach the gate.
+h = P.hGate + max(vz^2 - P.vGate^2,0)/(2*P.aBrake) + P.hMargin;
 end
-fE = 1;  if C.engOut, fE = (P.nEng-1)/P.nEng; end
 
-gE = [0;0;-gravityAt(hE,P)];
-tgo = max(P.tgoMin, 2*max(hE,0.5)/(abs(vE(3)) + P.vTouch));
-rf = [P.target(:); 0];  vf = [0;0;-P.vTouch];
-if hE > P.hFinal
-    ZEM = rf - (C.pE + vE*tgo + 0.5*gE*tgo^2);
-    ZEV = vf - (vE + gE*tgo);
-    ac = 6*ZEM/tgo^2 - 2*ZEV/tgo;
+function [C,F] = guide(C,P)
+% Return the thrust force wanted in world axes (N).
+h = C.pE(3);  v = C.vE;  gz = -gravityAt(h,P);
+
+% Vertical: ZEM/ZEV law to the gate, then to 15 m, then ease off to a steady 1 m/s.
+if h <= P.hGate + P.hSwitch, C.gate = true; end
+if C.gate, hT = P.hFinal - 5;  vT = P.vTouch;  else, hT = P.hGate;  vT = P.vGate;  end
+if h > P.hFinal
+    tgo = max(P.tgoMin, 2*max(h-hT,0.5)/(abs(v(3)) + vT));
+    zem = hT - (h + v(3)*tgo + 0.5*gz*tgo^2);
+    zev = -vT - (v(3) + gz*tgo);
+    az = 6*zem/tgo^2 - 2*zev/tgo;
 else
-    ac = [0; 0; 2.0*(-P.vTouch - vE(3))] - gE;
+    slow = P.vTouch + P.kSlow*max(h-(P.hFinal-5),0);
+    az = 2.0*(-slow - v(3)) - gz;
 end
-tiltLim = P.tiltLow + (P.tiltMax-P.tiltLow)*min(max((hE-P.hFinal)/(P.hTilt-P.hFinal),0),1);
-e = P.target(:) - C.pE(1:2);  dist = norm(e);
-aLat = P.latUse*max(ac(3),-gE(3))*tan(P.tiltLow);
-vdes = min([P.vLatMax, sqrt(2*aLat*dist), P.kPos*dist]);
-if dist > 1e-6, vdir = e/dist; else, vdir = [0;0]; end
-ac(1:2) = P.kLat*(vdes*vdir - vE(1:2));
-[~,~,rhoE] = atmLookup(P.atm,max(hE,0));
-Fd = -0.5*rhoE*norm(vE)*P.Cd*P.Aref*vE;
-Fw = C.mE*ac - Fd;
-Fw(3) = max(Fw(3),1.0);
-horiz = norm(Fw(1:2));  maxH = Fw(3)*tan(tiltLim);
-if horiz > maxH && horiz > 0, Fw(1:2) = Fw(1:2)*maxH/horiz; end
-Tcmd = max(P.Tmin,min(P.Tmax*P.TmaxScale,norm(Fw)/fE));
-dDes = Fw/norm(Fw);
 
-aNose = RE*[1;0;0];
-qe = qFromTwoVec(aNose,dDes);
+% Horizontal: aim for a speed that can still be stopped at the target, then follow it.
+e = P.target(:) - C.pE(1:2);  dist = norm(e);
+if h > P.hTilt, aLat = P.aDivert; else, aLat = P.latUse*max(az,-gz)*tan(P.tiltLow); end
+speed = min([P.vLatMax, sqrt(2*aLat*dist), P.kPos*dist]);
+if dist > 1e-6, vdes = speed*e/dist; else, vdes = [0;0]; end
+axy = P.kLat*(vdes - v(1:2));
+
+% Force = mass * acceleration, minus the drag that already helps.
+[~,~,rho] = atmLookup(P.atm,max(h,0));
+drag = -0.5*rho*norm(v)*P.Cd*P.Aref*v;
+F = C.mE*[axy; az] - drag;
+F(3) = max(F(3),1.0);
+
+% Tilting the body also makes an air side force that pushes the opposite way. At 28 m/s it is
+% larger than the thrust, so steering is reversed. Correct for it, or do not steer at all.
+side = 0.5*rho*(v'*v)*P.Aref*P.CNa;
+eff = 1 - side/F(3);
+if eff > P.effMin, F(1:2) = F(1:2)/eff; else, F(1:2) = [0;0]; end
+
+% Limit on the lean of the thrust: 25 deg above 100 m, 8 deg at 15 m, 3 deg at touchdown.
+hc = min(max(h,0),P.hTilt);
+most = F(3)*tan(interp1([0 P.hFinal P.hTilt],[P.tiltTouch P.tiltLow P.tiltMax],hc));
+horiz = norm(F(1:2));
+if horiz > most, F(1:2) = F(1:2)*most/horiz; end
+end
+
+function [C,u] = steer(F,wE,RE,C,P,dtc)
+% Turn the wanted force into throttle and two gimbal angles.
+fE = 1;  if C.engOut, fE = (P.nEng-1)/P.nEng; end
+[burn,I] = massProps(C.mE,P);
+arm = P.armWet + burn*(P.armDry-P.armWet);
+throttle = max(P.Tmin,min(P.Tmax*P.TmaxScale,norm(F)/fE));
+
+% With one engine out the thrust no longer passes through the centre of mass. The gimbal angle
+% that trims this is known, so feed it forward, and point the thrust line (not the nose) at F.
+if C.engOut
+    off = engineOffset(P);
+    C.ff = C.ff + ([-off(2); -off(1)]/arm - C.ff)*dtc/P.tauFF;
+end
+p = C.ff(1);  y = C.ff(2);
+line = [cos(p)*cos(y); sin(y); sin(p)*cos(y)];
+qe = qFromTwoVec(RE*line,F/norm(F));
 eB = RE'*(2*qe(2:4));
 C.eB = eB;
 
+% Attitude error -> limited turn rate -> limited angular acceleration -> gimbal angle.
+% The second limit keeps gimbal travel free for the trim angle after an engine failure.
+want = max(min(P.Kp/P.Kd*eB,P.wMax),-P.wMax);
 intY = max(min(C.intY + eB(2)*dtc, P.intMax),-P.intMax);
 intZ = max(min(C.intZ + eB(3)*dtc, P.intMax),-P.intMax);
-alY = P.Kp*eB(2) + P.Ki*intY - P.Kd*wE(2);
-alZ = P.Kp*eB(3) + P.Ki*intZ - P.Kd*wE(3);
-Teff = fE*max(C.Tf,P.Tmin);
-ffP = 0;  ffY = 0;
-if C.engOut
-    off = engineOffset(P);
-    ffP = -off(2)/armE;  ffY = -off(1)/armE;
-end
-dPraw =  IE(2,2)*alY/(armE*Teff) + ffP;
-dYraw = -IE(3,3)*alZ/(armE*Teff) + ffY;
-if abs(dPraw) < P.gMax, C.intY = intY; end
-if abs(dYraw) < P.gMax, C.intZ = intZ; end
-dPcmd = max(min(dPraw,P.gMax),-P.gMax);
-dYcmd = max(min(dYraw,P.gMax),-P.gMax);
-
-cmd(1:3) = [Tcmd; dPcmd; dYcmd];
-C.Tprev = Tcmd;
+alY = max(min(P.Kd*(want(2) - wE(2)),P.alMax),-P.alMax) + P.Ki*intY;
+alZ = max(min(P.Kd*(want(3) - wE(3)),P.alMax),-P.alMax) + P.Ki*intZ;
+torque = arm*fE*max(C.Tf,P.Tmin);
+pitch =  I(2,2)*alY/torque + p;
+yaw   = -I(3,3)*alZ/torque + y;
+if abs(pitch) < P.gMax, C.intY = intY; end      % stop integrating while a gimbal is on its stop
+if abs(yaw)   < P.gMax, C.intZ = intZ; end
+if C.tPhase <= P.tSettle, pitch = 0;  yaw = 0; end   % hold the gimbals still while thrust builds up
+u = [throttle; max(min(pitch,P.gMax),-P.gMax); max(min(yaw,P.gMax),-P.gMax)];
+C.Tprev = throttle;
 end
 
 % =========================================================================
@@ -370,10 +416,6 @@ q = q/norm(q);  a = q(1); b = q(2); c = q(3); d = q(4);
 R = [1-2*(c^2+d^2), 2*(b*c-a*d),   2*(b*d+a*c);
      2*(b*c+a*d),   1-2*(b^2+d^2), 2*(c*d-a*b);
      2*(b*d-a*c),   2*(c*d+a*b),   1-2*(b^2+c^2)];
-end
-
-function q = quatNorm(q)
-q = q/norm(q);
 end
 
 function q = quatMul(a,b)
@@ -396,7 +438,7 @@ if c < -1 + 1e-9
     if norm(ax) < 1e-6, ax = cross(a,[0;1;0]); end
     q = [0; ax/norm(ax)];
 else
-    q = quatNorm([1+c; cross(a,b)]);
+    q = [1+c; cross(a,b)];  q = q/norm(q);
 end
 end
 
@@ -410,8 +452,8 @@ end
 % =========================================================================
 function makePlots(L,P,out)
 t = L.t;  X = L.X;  d = 180/pi;
- tilt = acos(max(-1,min(1,tiltCos(X(7:10,:)))))*d;
- tiltE = acos(max(-1,min(1,tiltCos(L.qE))))*d;
+tilt = acos(max(-1,min(1,tiltCos(X(7:10,:)))))*d;
+tiltE = acos(max(-1,min(1,tiltCos(L.qE))))*d;
 mach = zeros(size(t));  rho = mach;
 for i = 1:numel(t)
     [Tk,~,rr] = atmLookup(P.atm,max(X(3,i),0));

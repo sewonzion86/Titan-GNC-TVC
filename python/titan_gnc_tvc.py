@@ -1,15 +1,18 @@
-"""6-DOF Titan powered descent: 2-axis TVC, ZEM/ZEV guidance, noisy sensors, optional engine-out.
+"""Titan powered-descent simulation: 6-DOF lander, noisy sensors, guidance and thrust-vector control.
 
-    python titan_gnc_tvc.py                  nominal run + plots
-    python titan_gnc_tvc.py --noplot         nominal run, no plots
-    python titan_gnc_tvc.py --cases          named stress cases
-    python titan_gnc_tvc.py --mc 200         Monte Carlo (parallel) + requirement pass rates
+    python titan_gnc_tvc.py                  nominal landing, then the plots
+    python titan_gnc_tvc.py --noplot         nominal landing, text only
+    python titan_gnc_tvc.py --cases          ten stress cases against nine requirements
+    python titan_gnc_tvc.py --mc 200         200 random landings (uses every CPU core)
+    python titan_gnc_tvc.py --engine-out 100 100 landings in which one engine stops at a random height
 
-Python API: out = simulate(seed=7, plots=False, windScale=3, engFailIdx=2)
-World: x east, y north, z up. Body x = thrust axis. Quaternion scalar-first, body->world.
-State: pos(3) vel(3) quat(4) rate(3) mass pitchGimbal yawGimbal thrust.
-Port of Titan_GNC_TVC.m (same model; random streams differ, so results match statistically only).
-Vehicle values are assumed (notional). Not flight software. Requires numpy; matplotlib for plots.
+From Python:  out = simulate(seed=7, windScale=3, engFailIdx=2)
+
+World axes: x east, y north, z up.  Body x is the thrust axis.  Quaternions are scalar first, body to world.
+State (17): position 3, velocity 3, quaternion 4, body rates 3, mass, pitch gimbal, yaw gimbal, thrust.
+
+The vehicle numbers are assumed, not from a real lander. This is a study model, not flight software.
+matlab/Titan_GNC_TVC.m is the same model; the random numbers differ, so runs match only on average.
 """
 import argparse
 import math
@@ -23,10 +26,14 @@ D2R = math.pi / 180.0
 def params(**opts):
     d = D2R
     P = SimpleNamespace(
+        # Titan: gravity, surface pressure, mean molar mass, temperature profile (km, K)
         GM=8.978e12, Rt=2574.73e3, g0=9.80665,
         p0=146700.0, Meff=0.028535, Rgas=8.314462,
         Tpts=np.array([[0, 93.65], [10, 83.0], [44, 70.43], [60, 71.5]]),
         rhoScale=1.0, windScale=1.0,
+        windLow=np.array([0.3, 0.1]), windHigh=np.array([1.0, 0.2]), windH=5000.0,
+        gustAmp=np.array([0.3, 0.2, 0.1]), gustW=np.array([0.5, 0.8, 0.3]),
+        # vehicle: mass (kg), engine (s, N), aerodynamics, inertia (kg m2), gimbal arm (m)
         m0=1200.0, mDry=1050.0, massScale=1.0, Isp=310.0, IspScale=1.0,
         Tmax=10000.0, Tmin=750.0, TmaxScale=1.0, tauT=0.15,
         D=1.07, Cd=0.8, CNa=1.5, cpOff=0.12, Cmq=-0.8, Clp=-0.5,
@@ -34,24 +41,29 @@ def params(**opts):
         armWet=1.00, armDry=1.04,
         tauServo=0.08, servoRate=20 * d, gMax=12 * d, misalign=np.array([0.2, -0.15]) * d,
         rcsMax=60.0,
+        # engine-out: which engine (1-4, 0 = none), altitude it stops, time to detect it
         nEng=4, engRadius=0.35, engFailIdx=0, engFailAlt=100.0, fdirDelay=0.5,
+        # state at the start of the run
         h0=2000.0, x0=np.array([-60.0, 30.0]), v0=np.array([0.8, 0.1, -7.0]),
         w0=np.array([0.0, 0.005, -0.004]), tilt0=3 * d,
         target=np.array([0.0, 0.0]),
-        windLow=np.array([0.3, 0.1]), windHigh=np.array([1.0, 0.2]), windH=5000.0,
-        gustAmp=np.array([0.3, 0.2, 0.1]), gustW=np.array([0.5, 0.8, 0.3]),
+        # sensors: gyro, accelerometer, radar altimeter, Doppler velocity, terrain-relative position
         gyroSigma=0.01 * d, gyroBias=np.array([0.010, -0.008, 0.006]) * d, gyroBiasResid=0.002 * d,
         accSigma=0.01, accBias=np.array([0.004, -0.003, 0.005]),
         radarSigma0=0.3, radarSigmaK=0.005, radarMax=5000.0,
         dopSigma0=0.03, dopSigmaK=0.002,
         trnSigma=3.0, trnEvery=50, trnAlt=1500.0,
         navPosErr=np.array([8.0, 8.0, 5.0]), navVelErr=0.2, navAttErr=0.1 * d, massEstErr=0.005,
-        kR1=5.0, kR2=6.25, kDop=0.2, kT1=1.0, kT2=0.3,
+        # navigation filter gains
+        kR1=5.0, kR2=6.25, kDop=0.2, kT1=0.2, kT2=0.02,
+        # guidance: brake to vGate by hGate, then steer to the target and land
+        hGate=350.0, vGate=14.0, hSwitch=40.0, aBrake=1.0, hMargin=50.0, vTouch=1.0, tgoMin=1.5, hFinal=15.0, kSlow=0.18,
+        kLat=0.40, kPos=0.10, vLatMax=15.0, aDivert=0.30, latUse=0.5, effMin=0.35,
+        tiltMax=25 * d, tiltLow=8 * d, tiltTouch=3 * d, hTilt=100.0,
+        # attitude control
+        wn=1.2, zeta=0.9, Ki=0.1, intMax=1.0, wMax=5 * d, alMax=10 * d, tSettle=0.5, tauFF=0.6,
+        # simulation
         dt=0.01, ctrlHz=50, tEnd=300.0,
-        aBrake=4.0, hMargin=400.0, vTouch=1.0, tgoMin=1.5,
-        tiltMax=25 * d, tiltLow=8 * d, hTilt=100.0, hFinal=15.0,
-        vLatMax=15.0, kLat=1.0, kPos=0.4, latUse=0.5,
-        wn=1.2, zeta=0.9, Ki=0.1, intMax=1.0,
     )
     P.Aref = math.pi * (P.D / 2) ** 2
     P.Kp = P.wn ** 2
@@ -243,14 +255,13 @@ def init_controller(X, P, rng):
     C.eB = np.zeros(3)
     C.engOut = False
     C.tFail = -1.0
+    C.gate = False
+    C.ff = np.zeros(2)
     return C
 
 
-def flight_software(t, S, C, P):
-    dtc = 1.0 / P.ctrlHz
-    cmd = np.zeros(4)
-    fE = (P.nEng - 1) / P.nEng if C.engOut else 1.0
-
+def navigate(S, C, P, dtc):
+    """Dead-reckon with the IMU, then pull the estimate towards each sensor with a fixed gain."""
     wE = S["gyro"] - C.bE
     C.qE = quat_integrate(C.qE, wE, dtc)
     RE = quat2R(C.qE)
@@ -263,90 +274,128 @@ def flight_software(t, S, C, P):
         C.vE[2] += P.kR2 * dtc * r
     C.vE = C.vE + P.kDop * (RE @ S["dopp"] - C.vE)
     if S["trnNew"]:
+        # Each position fix is only good to 3 m, so take a fifth of it, not all of it.
         Tg = P.trnEvery * dtc
         rg = S["trnPos"] - C.pE[0:2]
         C.pE[0:2] += P.kT1 * Tg * rg
         C.vE[0:2] += P.kT2 * Tg * rg
+    # Track thrust and mass from what was commanded.
+    fE = (P.nEng - 1) / P.nEng if C.engOut else 1.0
     C.Tf += (C.Tprev - C.Tf) * dtc / P.tauT
     C.mE = max(C.mE - fE * C.Tf / (P.Isp * P.g0) * dtc, P.mDry)
-    burnE, IE = mass_props(C.mE, P)
-    armE = P.armWet + burnE * (P.armDry - P.armWet)
+    return wE, RE
 
-    cmd[3] = min(max(-IE[0] * wE[0], -P.rcsMax), P.rcsMax)
 
-    hE = C.pE[2]
-    vE = C.vE
+def ignition_altitude(vz, P):
+    """Height needed to brake from vz to vGate at aBrake and still reach the gate."""
+    return P.hGate + max(vz ** 2 - P.vGate ** 2, 0.0) / (2 * P.aBrake) + P.hMargin
 
-    if C.phase == 0:
-        hIgn = vE[2] ** 2 / (2 * P.aBrake) + P.hMargin
-        if vE[2] < 0 and hE <= hIgn:
+
+def guide(C, P):
+    """Return the thrust force wanted in world axes (N)."""
+    h, v = C.pE[2], C.vE
+    g = np.array([0.0, 0.0, -gravity(h, P)])
+
+    # Vertical: ZEM/ZEV law to the gate, then to 15 m, then ease off to a steady 1 m/s.
+    if h <= P.hGate + P.hSwitch:
+        C.gate = True
+    hT, vT = (P.hFinal - 5, P.vTouch) if C.gate else (P.hGate, P.vGate)
+    if h > P.hFinal:
+        tgo = max(P.tgoMin, 2 * max(h - hT, 0.5) / (abs(v[2]) + vT))
+        zem = hT - (h + v[2] * tgo + 0.5 * g[2] * tgo ** 2)
+        zev = -vT - (v[2] + g[2] * tgo)
+        az = 6 * zem / tgo ** 2 - 2 * zev / tgo
+    else:
+        slow = P.vTouch + P.kSlow * max(h - (P.hFinal - 5), 0.0)
+        az = 2.0 * (-slow - v[2]) - g[2]
+
+    # Horizontal: aim for a speed that can still be stopped at the target, then follow it.
+    e = P.target - C.pE[0:2]
+    dist = float(np.linalg.norm(e))
+    aLat = P.aDivert if h > P.hTilt else P.latUse * max(az, -g[2]) * math.tan(P.tiltLow)
+    speed = min(P.vLatMax, math.sqrt(2 * aLat * dist), P.kPos * dist)
+    vdes = speed * e / dist if dist > 1e-6 else np.zeros(2)
+    axy = P.kLat * (vdes - v[0:2])
+
+    # Force = mass * acceleration, minus the drag that already helps.
+    rho = atm_lookup(P.atm, max(h, 0.0))[2]
+    drag = -0.5 * rho * np.linalg.norm(v) * P.Cd * P.Aref * v
+    F = C.mE * np.array([axy[0], axy[1], az]) - drag
+    F[2] = max(F[2], 1.0)
+
+    # Tilting the body also makes an air side force that pushes the opposite way. At 28 m/s it is
+    # larger than the thrust, so steering is reversed. Correct for it, or do not steer at all.
+    side = 0.5 * rho * float(v @ v) * P.Aref * P.CNa
+    eff = 1 - side / F[2]
+    F[0:2] = F[0:2] / eff if eff > P.effMin else 0.0
+
+    # Limit on the lean of the thrust: 25 deg above 100 m, 8 deg at 15 m, 3 deg at touchdown.
+    most = F[2] * math.tan(np.interp(h, [0.0, P.hFinal, P.hTilt], [P.tiltTouch, P.tiltLow, P.tiltMax]))
+    horiz = float(np.linalg.norm(F[0:2]))
+    if horiz > most:
+        F[0:2] *= most / horiz
+    return F
+
+
+def steer(F, wE, RE, C, P, dtc):
+    """Turn the wanted force into throttle and two gimbal angles."""
+    fE = (P.nEng - 1) / P.nEng if C.engOut else 1.0
+    burn, I = mass_props(C.mE, P)
+    arm = P.armWet + burn * (P.armDry - P.armWet)
+    size = float(np.linalg.norm(F))
+    throttle = max(P.Tmin, min(P.Tmax * P.TmaxScale, size / fE))
+
+    # With one engine out the thrust no longer passes through the centre of mass. The gimbal angle
+    # that trims this is known, so feed it forward, and point the thrust line (not the nose) at F.
+    if C.engOut:
+        off = engine_offset(P)
+        C.ff = C.ff + (np.array([-off[1], -off[0]]) / arm - C.ff) * dtc / P.tauFF
+    p, y = C.ff
+    line = np.array([math.cos(p) * math.cos(y), math.sin(y), math.sin(p) * math.cos(y)])
+    eB = RE.T @ (2 * q_from_two_vec(RE @ line, F / size)[1:4])
+    C.eB = eB
+
+    # Attitude error -> limited turn rate -> limited angular acceleration -> gimbal angle.
+    # The second limit keeps gimbal travel free for the trim angle after an engine failure.
+    want = np.clip(P.Kp / P.Kd * eB, -P.wMax, P.wMax)
+    intY = min(max(C.intY + eB[1] * dtc, -P.intMax), P.intMax)
+    intZ = min(max(C.intZ + eB[2] * dtc, -P.intMax), P.intMax)
+    alY = min(max(P.Kd * (want[1] - wE[1]), -P.alMax), P.alMax) + P.Ki * intY
+    alZ = min(max(P.Kd * (want[2] - wE[2]), -P.alMax), P.alMax) + P.Ki * intZ
+    torque = arm * fE * max(C.Tf, P.Tmin)
+    pitch = I[1] * alY / torque + p
+    yaw = -I[2] * alZ / torque + y
+    if abs(pitch) < P.gMax:      # stop integrating while a gimbal is on its stop
+        C.intY = intY
+    if abs(yaw) < P.gMax:
+        C.intZ = intZ
+    if C.tPhase <= P.tSettle:    # hold the gimbals still while thrust builds up
+        pitch = yaw = 0.0
+    C.Tprev = throttle
+    return throttle, min(max(pitch, -P.gMax), P.gMax), min(max(yaw, -P.gMax), P.gMax)
+
+
+def flight_software(t, S, C, P):
+    """One 50 Hz step. Returns the controller memory and [throttle, pitch, yaw, roll torque]."""
+    dtc = 1.0 / P.ctrlHz
+    cmd = np.zeros(4)
+    wE, RE = navigate(S, C, P, dtc)
+    cmd[3] = min(max(-mass_props(C.mE, P)[1][0] * wE[0], -P.rcsMax), P.rcsMax)
+
+    if C.phase == 0:             # falling, engine off
+        if C.vE[2] < 0 and C.pE[2] <= ignition_altitude(C.vE[2], P):
             C.phase = 1
-            C.tPhase = 0.0
         else:
             C.eB = np.zeros(3)
             return C, cmd
     C.tPhase += dtc
 
-    if P.engFailIdx > 0 and not C.engOut and hE < P.engFailAlt:
+    if P.engFailIdx > 0 and not C.engOut and C.pE[2] < P.engFailAlt:
         if C.tFail < 0:
             C.tFail = t
-        if t - C.tFail >= P.fdirDelay:
-            C.engOut = True
-    fE = (P.nEng - 1) / P.nEng if C.engOut else 1.0
+        C.engOut = t - C.tFail >= P.fdirDelay
 
-    gE = np.array([0.0, 0.0, -gravity(hE, P)])
-    tgo = max(P.tgoMin, 2 * max(hE, 0.5) / (abs(vE[2]) + P.vTouch))
-    rf = np.array([P.target[0], P.target[1], 0.0])
-    vf = np.array([0.0, 0.0, -P.vTouch])
-    if hE > P.hFinal:
-        ZEM = rf - (C.pE + vE * tgo + 0.5 * gE * tgo ** 2)
-        ZEV = vf - (vE + gE * tgo)
-        ac = 6 * ZEM / tgo ** 2 - 2 * ZEV / tgo
-    else:
-        ac = np.array([0.0, 0.0, 2.0 * (-P.vTouch - vE[2])]) - gE
-    tilt_lim = P.tiltLow + (P.tiltMax - P.tiltLow) * min(max((hE - P.hFinal) / (P.hTilt - P.hFinal), 0.0), 1.0)
-    e = P.target - C.pE[0:2]
-    dist = float(np.linalg.norm(e))
-    aLat = P.latUse * max(ac[2], -gE[2]) * math.tan(P.tiltLow)
-    vdes = min(P.vLatMax, math.sqrt(2 * aLat * dist), P.kPos * dist)
-    vdir = e / dist if dist > 1e-6 else np.zeros(2)
-    ac[0:2] = P.kLat * (vdes * vdir - vE[0:2])
-    rhoE = atm_lookup(P.atm, max(hE, 0.0))[2]
-    Fd = -0.5 * rhoE * np.linalg.norm(vE) * P.Cd * P.Aref * vE
-    Fw = C.mE * ac - Fd
-    Fw[2] = max(Fw[2], 1.0)
-    horiz = float(np.linalg.norm(Fw[0:2]))
-    maxH = Fw[2] * math.tan(tilt_lim)
-    if horiz > maxH and horiz > 0:
-        Fw[0:2] *= maxH / horiz
-    Tcmd = max(P.Tmin, min(P.Tmax * P.TmaxScale, float(np.linalg.norm(Fw)) / fE))
-    dDes = Fw / np.linalg.norm(Fw)
-
-    aNose = RE[:, 0]
-    qe = q_from_two_vec(aNose, dDes)
-    eB = RE.T @ (2 * qe[1:4])
-    C.eB = eB
-
-    intY = min(max(C.intY + eB[1] * dtc, -P.intMax), P.intMax)
-    intZ = min(max(C.intZ + eB[2] * dtc, -P.intMax), P.intMax)
-    alY = P.Kp * eB[1] + P.Ki * intY - P.Kd * wE[1]
-    alZ = P.Kp * eB[2] + P.Ki * intZ - P.Kd * wE[2]
-    Teff = fE * max(C.Tf, P.Tmin)
-    ffP = ffY = 0.0
-    if C.engOut:
-        off = engine_offset(P)
-        ffP = -off[1] / armE
-        ffY = -off[0] / armE
-    dPraw = IE[1] * alY / (armE * Teff) + ffP
-    dYraw = -IE[2] * alZ / (armE * Teff) + ffY
-    if abs(dPraw) < P.gMax:
-        C.intY = intY
-    if abs(dYraw) < P.gMax:
-        C.intZ = intZ
-    cmd[0] = Tcmd
-    cmd[1] = min(max(dPraw, -P.gMax), P.gMax)
-    cmd[2] = min(max(dYraw, -P.gMax), P.gMax)
-    C.Tprev = Tcmd
+    cmd[0:3] = steer(guide(C, P), wE, RE, C, P, dtc)
     return C, cmd
 
 
@@ -411,6 +460,7 @@ def simulate(seed=7, plots=False, verbose=True, **opts):
     out["touchLatSpeed"] = float(np.linalg.norm(X[3:5]))
     out["touchTiltDeg"] = math.degrees(math.acos(max(-1.0, min(1.0, R[2, 0]))))
     out["landErr"] = float(np.linalg.norm(X[0:2] - P.target))
+    out["touchX"], out["touchY"] = float(X[0]), float(X[1])
     out["propUsed"] = float(P.m0 * P.massScale - X[13])
     out["propLeft"] = float(X[13] - P.mDry)
     out["navErrEnd"] = float(np.linalg.norm(L["pE"][-1] - L["X"][-1, 0:3]))
@@ -526,21 +576,26 @@ CASES = [
 ]
 
 
+METRICS = ["touchX", "touchY", "touchVz", "touchLatSpeed", "touchTiltDeg", "landErr", "propUsed", "propLeft", "maxGimbalDeg",
+           "peakThrust", "ignitionAlt", "burnTime", "peakQdyn", "navErrEnd"]
+
+
 def _check(o):
     return [bool(f(o)) for _, f in REQ]
 
 
+def _slim(o):
+    """Drop the time histories so a few hundred runs fit in memory."""
+    return {k: v for k, v in o.items() if k not in ("log", "params")}
+
+
 def _case_job(item):
     name, op = item
-    try:
-        o = simulate(seed=7, verbose=False, **op)
-        return name, o
-    except Exception as e:
-        return name, e
+    return name, _slim(simulate(seed=7, verbose=False, **op))
 
 
-def _mc_job(args):
-    k, = args
+def _mc_job(k):
+    """Landing number k with every uncertain input drawn at random."""
     rng = np.random.default_rng(5000 + k)
     u = lambda a, b: rng.uniform(a, b)
     g = lambda n=None: rng.standard_normal(n)
@@ -555,22 +610,38 @@ def _mc_job(args):
         gyroBias=np.array([0.010, -0.008, 0.006]) * d * (1 + 0.5 * g(3)),
         accBias=np.array([0.004, -0.003, 0.005]) + 0.002 * g(3),
     )
-    try:
-        o = simulate(seed=1000 + k, verbose=False, **op)
-        return _check(o), o
-    except Exception:
-        return [False] * len(REQ), None
+    return _slim(simulate(seed=1000 + k, verbose=False, **op))
 
 
-def run_cases(workers=None):
+def _engine_out_job(k):
+    """Landing number k with one of the four engines stopping somewhere between 600 m and 15 m."""
+    r = np.random.default_rng(9000 + k)
+    op = dict(engFailIdx=1 + k % 4, engFailAlt=r.uniform(15, 600), windScale=r.uniform(0.5, 3), rhoScale=r.uniform(0.9, 1.1),
+              massScale=r.uniform(0.97, 1.03), x0=np.array([-60.0, 30.0]) + 40 * r.standard_normal(2))
+    return op["engFailAlt"], _slim(simulate(seed=2000 + k, verbose=False, **op))
+
+
+def engine_out(n=100, workers=None, csv=None):
+    from concurrent.futures import ProcessPoolExecutor
+    print(f"=== ONE ENGINE STOPS AT A RANDOM HEIGHT (N = {n}) ===")
+    with ProcessPoolExecutor(workers) as ex:
+        results = list(ex.map(_engine_out_job, range(n)))
+    if csv:
+        save_csv(csv, [(f"{k + 1}: engine {1 + k % 4} at {h:.0f} m", o) for k, (h, o) in enumerate(results)])
+    passes = np.array([_check(o) for _, o in results])
+    print(f"All nine requirements met: {passes.all(axis=1).sum()}/{n}")
+    for (name, _), col in zip(REQ, passes.T):
+        print(f"  {name:48s} {col.sum():4d}/{n}")
+
+
+def run_cases(workers=None, csv=None):
     from concurrent.futures import ProcessPoolExecutor
     print("=== STRESS CASES ===")
     with ProcessPoolExecutor(workers) as ex:
         results = list(ex.map(_case_job, CASES))
+    if csv:
+        save_csv(csv, results)
     for name, o in results:
-        if isinstance(o, Exception):
-            print(f"{name:34s} ERROR: {o}")
-            continue
         ok = all(_check(o))
         print(f"{name:34s} {'PASS' if ok else 'FAIL'}  vz {o['touchVz']:.2f}  lat {o['touchLatSpeed']:.2f}  "
               f"err {o['landErr']:.2f} m  prop left {o['propLeft']:.1f} kg")
@@ -584,23 +655,32 @@ def wilson(k, n, z=1.96):
     return max(0.0, c - h), min(1.0, c + h)
 
 
-def monte_carlo(n=100, workers=None):
+def save_csv(path, rows):
+    """Write one line per run: name, then the numbers in METRICS, then pass or fail for each requirement."""
+    import csv
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["run"] + METRICS + [name.split()[0] for name, _ in REQ])
+        for name, o in rows:
+            w.writerow([name] + [f"{o[k]:.4f}" for k in METRICS] + [int(c) for c in _check(o)])
+
+
+def monte_carlo(n=100, workers=None, csv=None):
     from concurrent.futures import ProcessPoolExecutor
     print(f"=== MONTE CARLO (N = {n}) ===")
     with ProcessPoolExecutor(workers) as ex:
-        results = list(ex.map(_mc_job, [(k,) for k in range(n)]))
-    passes = np.array([r[0] for r in results])
+        outs = list(ex.map(_mc_job, range(n)))
+    passes = np.array([_check(o) for o in outs])
     all_ok = passes.all(axis=1)
     lo, hi = wilson(int(all_ok.sum()), n)
     print(f"Overall pass: {all_ok.sum()}/{n} = {100 * all_ok.mean():.1f} %  (95% Wilson CI {100 * lo:.1f} - {100 * hi:.1f} %)")
     print("\nPer-requirement pass rate:")
     for (name, _), col in zip(REQ, passes.T):
         print(f"  {name:48s} {100 * col.mean():5.1f} %")
-    keys = ["touchVz", "touchLatSpeed", "touchTiltDeg", "landErr", "propLeft",
-            "maxGimbalDeg", "ignitionAlt", "burnTime", "peakQdyn", "navErrEnd"]
-    outs = [r[1] for r in results if r[1] is not None]
+    if csv:
+        save_csv(csv, [(k + 1, o) for k, o in enumerate(outs)])
     print(f"\n{'metric':16s} {'mean':>9s} {'std':>9s} {'p1':>9s} {'p99':>9s}")
-    for key in keys:
+    for key in METRICS:
         x = np.array([o[key] for o in outs], dtype=float)
         x = x[~np.isnan(x)]
         print(f"{key:16s} {x.mean():9.3f} {x.std():9.3f} {np.percentile(x, 1):9.3f} {np.percentile(x, 99):9.3f}")
@@ -608,15 +688,19 @@ def monte_carlo(n=100, workers=None):
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--noplot", action="store_true")
-    ap.add_argument("--cases", action="store_true")
-    ap.add_argument("--mc", type=int, default=0)
-    ap.add_argument("--workers", type=int, default=None)
+    ap = argparse.ArgumentParser(description="Titan powered-descent simulation")
+    ap.add_argument("--noplot", action="store_true", help="nominal landing without the plots")
+    ap.add_argument("--cases", action="store_true", help="run the ten stress cases")
+    ap.add_argument("--mc", type=int, default=0, metavar="N", help="run N random landings")
+    ap.add_argument("--engine-out", type=int, default=0, metavar="N", help="run N landings in which one engine stops")
+    ap.add_argument("--csv", help="also save the case or Monte Carlo results to this file")
+    ap.add_argument("--workers", type=int, default=None, help="number of CPU processes")
     args = ap.parse_args()
     if args.cases:
-        run_cases(args.workers)
+        run_cases(args.workers, args.csv)
+    elif args.engine_out:
+        engine_out(args.engine_out, args.workers, args.csv)
     elif args.mc:
-        monte_carlo(args.mc, args.workers)
+        monte_carlo(args.mc, args.workers, args.csv)
     else:
         simulate(plots=not args.noplot)

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.asv
+*.m~
+octave-workspace
+.DS_Store
