@@ -4,6 +4,8 @@
 
 A simulation of a 1.2-tonne lander coming down on Saturn's moon Titan, in six degrees of freedom. The flight software only sees noisy sensors. It steers by swivelling the engines, and it still lands when one of the four engines stops.
 
+**[Fly the landing yourself, against this autopilot](https://sewonzion86.github.io/#titan)**
+
 ![The lander loses one engine 100 m above the ground and still touches down next to the target](figures/landing.gif)
 
 *One engine stops 100 m above the ground. The lander touches down 0.7 m from the target. It is not drawn to scale.*
